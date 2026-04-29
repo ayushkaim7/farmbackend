@@ -52,7 +52,7 @@ const getHealthUrl = () => {
   if (externalUrl) {
     return externalUrl.startsWith('http') ? `${externalUrl}/api/health` : `https://${externalUrl}/api/health`;
   }
-  return `https://captdeep-farm-backend.onrender.com/api/health`;
+  return `https://farmbackend-2gtf.onrender.com/api/health`;
 };
 
 setInterval(async () => {
