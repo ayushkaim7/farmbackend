@@ -7,6 +7,7 @@ const FixedAsset = require('../models/FixedAsset');
 const DailyExpenditure = require('../models/DailyExpenditure');
 const LabourWork = require('../models/LabourWork');
 const VendorDelivery = require('../models/VendorDelivery');
+const PersonalExpenditure = require('../models/PersonalExpenditure');
 const { authenticate, hasOperationalAccess, verifyFarmAccessHelper } = require('../middleware/auth.middleware');
 
 router.use(authenticate, hasOperationalAccess);
@@ -72,33 +73,92 @@ router.get('/farm/:farmId/profit', async (req, res) => {
     ]);
     const totalLeavesPlucked = leavesPlucked[0]?.total || 0;
 
-    const totalExpenditure = totalFixedAssets + totalDailyExpenditure + totalLabourPayment + totalOwnerInvestment;
-    const profit = totalIncome - totalExpenditure;
-    const profitMargin = totalIncome > 0 ? ((profit / totalIncome) * 100).toFixed(2) : 0;
+    // 7. Personal Expenditures per owner (date-filtered)
+    const personalExpQuery = { farmId: farm._id, ...dateQuery };
+    const personalExpenditures = await PersonalExpenditure.find(personalExpQuery)
+      .populate('ownerId', 'name username');
 
-    // Profit distribution by ownership percentage
-    const profitDistribution = farmOwners.map(fo => ({
-      owner: {
+    // Build a map: ownerId => total personal expenditure
+    const personalExpByOwner = {};
+    for (const pe of personalExpenditures) {
+      const ownerKey = pe.ownerId._id.toString();
+      personalExpByOwner[ownerKey] = (personalExpByOwner[ownerKey] || 0) + pe.amount;
+    }
+    const totalPersonalExpenditure = Object.values(personalExpByOwner).reduce((s, v) => s + v, 0);
+
+    // ── Profit Calculation ──
+    // Step 1: Farm-level expenses (fixed assets, daily, labour, owner investments)
+    const totalFarmExpenditure = totalFixedAssets + totalDailyExpenditure + totalLabourPayment + totalOwnerInvestment;
+
+    // Step 2: Gross profit before personal expenditure reimbursements
+    const grossProfit = totalIncome - totalFarmExpenditure;
+
+    // Step 3: Distributable profit = gross profit minus all personal expenditures
+    // (personal expenditures are paid out first from gross profit)
+    const distributableProfit = grossProfit - totalPersonalExpenditure;
+
+    const profitMargin = totalIncome > 0 ? ((grossProfit / totalIncome) * 100).toFixed(2) : 0;
+
+    // Step 4: Build profit distribution per owner
+    // Each owner gets: their personal expenditure reimbursement + % share of distributable profit
+    const allProfitDistribution = farmOwners.map(fo => {
+      const ownerKey = fo.ownerId._id.toString();
+      const personalReimbursement = personalExpByOwner[ownerKey] || 0;
+      const percentageShare = parseFloat(((distributableProfit * fo.ownershipPercentage) / 100).toFixed(2));
+      const totalPayout = parseFloat((personalReimbursement + percentageShare).toFixed(2));
+
+      return {
+        owner: {
+          id: fo.ownerId._id,
+          name: fo.ownerId.name,
+          username: fo.ownerId.username
+        },
+        ownershipPercentage: fo.ownershipPercentage,
+        investment: fo.investment || 0,
+        personalExpenditure: personalReimbursement,
+        percentageShare,
+        totalPayout
+      };
+    });
+
+    // ── Privacy: filter based on role ──
+    // Owners see ONLY their own row; superadmin sees all; managers see no ownership breakdown
+    let profitDistribution = [];
+    let ownersInfo = [];
+
+    if (req.user.role === 'superadmin') {
+      profitDistribution = allProfitDistribution;
+      ownersInfo = farmOwners.map(fo => ({
         id: fo.ownerId._id,
         name: fo.ownerId.name,
-        username: fo.ownerId.username
-      },
-      ownershipPercentage: fo.ownershipPercentage,
-      investment: fo.investment || 0,
-      profitShare: parseFloat(((profit * fo.ownershipPercentage) / 100).toFixed(2))
-    }));
+        username: fo.ownerId.username,
+        ownershipPercentage: fo.ownershipPercentage,
+        investment: fo.investment || 0
+      }));
+    } else if (req.user.role === 'owner') {
+      // Only show the current owner's own data
+      profitDistribution = allProfitDistribution.filter(
+        d => d.owner.id.toString() === req.user.userId.toString()
+      );
+      const myRecord = farmOwners.find(fo => fo.ownerId._id.toString() === req.user.userId.toString());
+      if (myRecord) {
+        ownersInfo = [{
+          id: myRecord.ownerId._id,
+          name: myRecord.ownerId.name,
+          username: myRecord.ownerId.username,
+          ownershipPercentage: myRecord.ownershipPercentage,
+          investment: myRecord.investment || 0
+        }];
+      }
+    }
+    // managers: profitDistribution and ownersInfo remain empty (no ownership info shown)
 
     res.json({
       success: true,
       data: {
         farm: { id: farm._id, name: farm.farmName, location: farm.location },
         period: { startDate: startDate || 'All time', endDate: endDate || 'Present' },
-        owners: farmOwners.map(fo => ({
-          name: fo.ownerId.name,
-          username: fo.ownerId.username,
-          ownershipPercentage: fo.ownershipPercentage,
-          investment: fo.investment || 0
-        })),
+        owners: ownersInfo,
         investment: {
           ownerInvestments: totalOwnerInvestment,
           fixedAssets: totalFixedAssets,
@@ -109,7 +169,8 @@ router.get('/farm/:farmId/profit', async (req, res) => {
           dailyExpenditure: totalDailyExpenditure,
           labourPayment: totalLabourPayment,
           ownerInvestments: totalOwnerInvestment,
-          total: totalExpenditure
+          personalExpenditure: totalPersonalExpenditure,
+          total: totalFarmExpenditure + totalPersonalExpenditure
         },
         income: { vendorPayments: totalIncome, total: totalIncome },
         leaves: {
@@ -117,7 +178,14 @@ router.get('/farm/:farmId/profit', async (req, res) => {
           deliveredToVendors: totalLeavesDelivered,
           difference: totalLeavesPlucked - totalLeavesDelivered
         },
-        profit: { amount: profit, margin: profitMargin + '%', status: profit >= 0 ? 'Profit' : 'Loss' },
+        profit: {
+          grossProfit,
+          totalPersonalExpenditure,
+          distributableProfit,
+          amount: grossProfit,
+          margin: profitMargin + '%',
+          status: grossProfit >= 0 ? 'Profit' : 'Loss'
+        },
         profitDistribution
       }
     });
@@ -156,18 +224,27 @@ router.get('/farm/:farmId/dashboard', async (req, res) => {
       { $group: { _id: null, total: { $sum: '$amount' } } }
     ]);
 
-    // Owner info
+    // Owner info — filtered by role for privacy
     const farmOwners = await FarmOwner.find({ farmId: farm._id }).populate('ownerId', 'name username');
+    let ownersInfo = [];
+    if (req.user.role === 'superadmin') {
+      ownersInfo = farmOwners.map(fo => ({
+        name: fo.ownerId.name,
+        ownershipPercentage: fo.ownershipPercentage,
+        investment: fo.investment || 0
+      }));
+    } else if (req.user.role === 'owner') {
+      const mine = farmOwners.find(fo => fo.ownerId._id.toString() === req.user.userId.toString());
+      if (mine) {
+        ownersInfo = [{ name: mine.ownerId.name, ownershipPercentage: mine.ownershipPercentage, investment: mine.investment || 0 }];
+      }
+    }
 
     res.json({
       success: true,
       data: {
         farm: { id: farm._id, name: farm.farmName, location: farm.location },
-        owners: farmOwners.map(fo => ({
-          name: fo.ownerId.name,
-          ownershipPercentage: fo.ownershipPercentage,
-          investment: fo.investment || 0
-        })),
+        owners: ownersInfo,
         currentMonth: {
           labour: {
             count: totalLabour,
@@ -261,25 +338,48 @@ router.get('/all-farms/profit', authenticate, async (req, res) => {
         { $group: { _id: null, total: { $sum: '$amount' } } }
       ]);
 
-      const income = vendorIncome[0]?.total || 0;
-      const expenditure = (dailyExp[0]?.total || 0) + (labourExp[0]?.total || 0) + (fixedAssetsAgg[0]?.total || 0) + totalOwnerInvestment;
-      const profit = income - expenditure;
+      // Personal expenditures per owner
+      const personalExps = await PersonalExpenditure.find({ farmId: farm._id, ...dateQuery });
+      const personalExpByOwner = {};
+      for (const pe of personalExps) {
+        const key = pe.ownerId.toString();
+        personalExpByOwner[key] = (personalExpByOwner[key] || 0) + pe.amount;
+      }
+      const totalPersonalExpenditure = Object.values(personalExpByOwner).reduce((s, v) => s + v, 0);
 
-      const distribution = farmOwners.map(fo => ({
-        owner: { id: fo.ownerId._id, name: fo.ownerId.name, username: fo.ownerId.username },
-        ownershipPercentage: fo.ownershipPercentage,
-        investment: fo.investment || 0,
-        profitShare: parseFloat(((profit * fo.ownershipPercentage) / 100).toFixed(2))
-      }));
+      const income = vendorIncome[0]?.total || 0;
+      const farmExpenditure = (dailyExp[0]?.total || 0) + (labourExp[0]?.total || 0) + (fixedAssetsAgg[0]?.total || 0) + totalOwnerInvestment;
+      const grossProfit = income - farmExpenditure;
+      const distributableProfit = grossProfit - totalPersonalExpenditure;
+
+      const distribution = farmOwners.map(fo => {
+        const ownerKey = fo.ownerId._id.toString();
+        const personalReimbursement = personalExpByOwner[ownerKey] || 0;
+        const percentageShare = parseFloat(((distributableProfit * fo.ownershipPercentage) / 100).toFixed(2));
+        return {
+          owner: { id: fo.ownerId._id, name: fo.ownerId.name, username: fo.ownerId.username },
+          ownershipPercentage: fo.ownershipPercentage,
+          investment: fo.investment || 0,
+          personalExpenditure: personalReimbursement,
+          percentageShare,
+          totalPayout: parseFloat((personalReimbursement + percentageShare).toFixed(2))
+        };
+      });
 
       return {
         farmId: farm._id,
         farmName: farm.farmName,
         location: farm.location,
-        owners: farmOwners.map(fo => ({ name: fo.ownerId.name, ownershipPercentage: fo.ownershipPercentage })),
+        owners: farmOwners.map(fo => ({
+          name: fo.ownerId.name,
+          ownershipPercentage: fo.ownershipPercentage
+        })),
         income,
-        expenditure,
-        profit,
+        expenditure: farmExpenditure + totalPersonalExpenditure,
+        grossProfit,
+        totalPersonalExpenditure,
+        distributableProfit,
+        profit: grossProfit,
         profitDistribution: distribution
       };
     }));

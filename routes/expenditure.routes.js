@@ -3,6 +3,8 @@ const express = require('express');
 const router = express.Router();
 const FixedAsset = require('../models/FixedAsset');
 const DailyExpenditure = require('../models/DailyExpenditure');
+const PersonalExpenditure = require('../models/PersonalExpenditure');
+const FarmOwner = require('../models/FarmOwner');
 const { authenticate, hasOperationalAccess, verifyFarmAccessHelper } = require('../middleware/auth.middleware');
 
 router.use(authenticate, hasOperationalAccess);
@@ -149,6 +151,126 @@ router.delete('/daily/:expenditureId', async (req, res) => {
 
     await expenditure.deleteOne();
     res.json({ success: true, message: 'Expenditure deleted successfully' });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+// ============ PERSONAL EXPENDITURE (Owner only) ============
+
+// Add personal expenditure (only owners can add their own)
+router.post('/personal', async (req, res) => {
+  try {
+    if (req.user.role !== 'owner' && req.user.role !== 'superadmin') {
+      return res.status(403).json({ success: false, message: 'Only owners can add personal expenditure.' });
+    }
+
+    const { farmId, date, amount, description, note } = req.body;
+    const check = await verifyFarmAccessHelper(req, farmId);
+    if (check.error) return res.status(check.status).json({ success: false, message: check.error });
+
+    // Determine which owner this belongs to
+    let ownerId = req.user.userId;
+    if (req.user.role === 'superadmin' && req.body.ownerId) {
+      ownerId = req.body.ownerId;
+    }
+
+    // Verify the owner is actually assigned to this farm
+    if (req.user.role === 'owner') {
+      const assignment = await FarmOwner.findOne({ farmId, ownerId: req.user.userId });
+      if (!assignment) {
+        return res.status(403).json({ success: false, message: 'You are not an owner of this farm.' });
+      }
+    }
+
+    const record = new PersonalExpenditure({
+      farmId,
+      ownerId,
+      date: date || new Date(),
+      amount: Number(amount),
+      description,
+      note: note || ''
+    });
+    await record.save();
+    res.status(201).json({ success: true, message: 'Personal expenditure added successfully', data: record });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+// Get personal expenditures for a farm (owner sees only their own; superadmin sees all)
+router.get('/personal/farm/:farmId', async (req, res) => {
+  try {
+    const check = await verifyFarmAccessHelper(req, req.params.farmId);
+    if (check.error) return res.status(check.status).json({ success: false, message: check.error });
+
+    const { startDate, endDate } = req.query;
+    const query = { farmId: req.params.farmId };
+
+    // Owners can only see their own personal expenditures
+    if (req.user.role === 'owner') {
+      query.ownerId = req.user.userId;
+    }
+
+    if (startDate || endDate) {
+      query.date = {};
+      if (startDate) query.date.$gte = new Date(startDate);
+      if (endDate) query.date.$lte = new Date(endDate);
+    }
+
+    const records = await PersonalExpenditure.find(query)
+      .populate('ownerId', 'name username')
+      .sort({ date: -1 });
+
+    const total = records.reduce((sum, r) => sum + r.amount, 0);
+    res.json({ success: true, data: { records, total } });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+// Update personal expenditure (owner can only update their own records)
+router.put('/personal/:id', async (req, res) => {
+  try {
+    const record = await PersonalExpenditure.findById(req.params.id);
+    if (!record) return res.status(404).json({ success: false, message: 'Record not found' });
+
+    // Owners can only edit their own records
+    if (req.user.role === 'owner' && record.ownerId.toString() !== req.user.userId.toString()) {
+      return res.status(403).json({ success: false, message: 'You can only edit your own personal expenditures.' });
+    }
+
+    const check = await verifyFarmAccessHelper(req, record.farmId);
+    if (check.error) return res.status(check.status).json({ success: false, message: check.error });
+
+    const { date, amount, description, note } = req.body;
+    if (date) record.date = date;
+    if (amount !== undefined) record.amount = Number(amount);
+    if (description) record.description = description;
+    if (note !== undefined) record.note = note;
+
+    await record.save();
+    res.json({ success: true, message: 'Personal expenditure updated successfully', data: record });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+// Delete personal expenditure (owner can only delete their own records)
+router.delete('/personal/:id', async (req, res) => {
+  try {
+    const record = await PersonalExpenditure.findById(req.params.id);
+    if (!record) return res.status(404).json({ success: false, message: 'Record not found' });
+
+    if (req.user.role === 'owner' && record.ownerId.toString() !== req.user.userId.toString()) {
+      return res.status(403).json({ success: false, message: 'You can only delete your own personal expenditures.' });
+    }
+
+    const check = await verifyFarmAccessHelper(req, record.farmId);
+    if (check.error) return res.status(check.status).json({ success: false, message: check.error });
+
+    await record.deleteOne();
+    res.json({ success: true, message: 'Personal expenditure deleted successfully' });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
   }

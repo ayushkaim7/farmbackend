@@ -49,7 +49,7 @@ app.get('/api/health', (req, res) => {
 // Internal self-ping every 3 minutes (attempts to keep the app active)
 const getHealthUrl = () => {
   const externalUrl = process.env.SELF_PING_URL || process.env.RENDER_EXTERNAL_URL;
-  if (externalUrl) {
+  if (externalUrl) {  
     return externalUrl.startsWith('http') ? `${externalUrl}/api/health` : `https://${externalUrl}/api/health`;
   }
   return `https://farmbackend-2gtf.onrender.com/api/health`;
